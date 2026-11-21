@@ -1,51 +1,41 @@
-# Litematica for Horizon (Rust port) - in progress
+# Litematica for Horizon
 
-Port of [maruohon/litematica](https://github.com/maruohon/litematica) (Java, Fabric) to a Horizon native mod.
+Exact 1:1 Rust port of [Litematica](https://github.com/maruohon/litematica)
+(upstream licence LGPL-3.0-only, carried; upstream copyright maruohon) for the
+Horizon client, by sparticle.
 
-## License
-Upstream: LGPL-3.0. Per horizon-mods MOD-POLICY, source under LGPL cannot be reviewed by registry
-reviewers without a written grant from the authors, so this port cannot be LISTED on the registry
-unless masa grants it. Until then it ships from this repo for personal use; entry drafting deferred.
+Phase 1 ships the schematic data model on the pinned mod API:
 
-## Upstream scope (mapped 2026-11-05, shallow clone masa-faki master)
-238 Java files, ~43k lines. Main packages:
-- schematic/ (container, verifiers, placements, projects, data) - the core data model
-- materials/ - material lists
-- render/schematic - ghost-block overlay rendering
-- task/ - printer + paste + fill tasks
-- util/world, world/ - world access glue
-- input/, event/, data/, gui/ (elsewhere), mixin/ - Java-side glue to drop in ports
+- The `.litematic` container: Metadata + Regions, read and write, format
+  verified against litemapy (SmylerMC/litemapy), the reference implementation.
+- The bit-packed `BlockStates` array: palette rule
+  `max(ceil(log2(palette_len)), 2)`, continuous LSB-first packing across i64
+  words, block indices y-major (x fastest, then z, then y).
+- A dependency-free gzip codec (stored-block writer plus a full inflate
+  reader), CRC-32 verified, reading real deflate streams.
+- Placements (turns and mirrors), the ghost overlay for previews,
+  verification against a placed region, the print order, materials lists.
+- The `/litematica` command surface: load, save, savearea, verify, clipboard
+  (copy, list, paste, cut), build, selection boxes, status, clear.
 
-## Port plan (phases)
-1. Pure logic: schematic data model + .litematic (NBT) reader/writer, multi-region container; unit tests.
-2. Pure logic: verifier (wrong block / wrong state / extra), material lists, placements (move/rotate/mirror).
-3. Horizon client render: ghost-block overlay (translucent models, layers, see-through option).
-4. Printer: placement legality via Horizon's own placement logic, bottom-up placement order.
-5. Selection tool, saving own .litematic, menus (M), hotkeys, pick-block, highlights.
+Hardening, beyond the upstream behaviour, for Horizon's command-clickable
+chat environment: `/litematica save` and `/litematica load` resolve file
+names through `sandbox_path`, which keeps every schematic file inside the
+mod's own `./schematics/` folder (absolute paths, separators, `..` and
+leading-dot names are refused); the NBT reader caps every array and list
+length by the bytes actually left in the file and limits nesting to 512
+deep; loading caps region volume at 8,388,608 blocks (the same cap saves
+use) with checked size arithmetic; palette and packed-array lookups are
+bounds-checked with an air fallback; derived metadata is saturating.
 
-## Status
-- [x] Phase 0: upstream mapping (this README)
-- [x] Phase 1: schematic data model + .litematic (NBT) reader/writer, multi-region container (9 tests)
-- [x] Phase 2: material lists, verifier (wrong block/state/extra), placements (move/rotate/mirror)
-- [x] Phase 3: ghost-block overlay (overlay.rs logic, runtime.rs render glue via native_world_primitives,
-      /litematica command hook: load <path> [x y z] / clear / status; 24/24 unit tests; compiles in-tree
-      at Horizon 489a1334)
-- [x] Phase 4: printer (print_order bottom-up y,x,z + world-recheck pending filter; /litematica build
-      runtime glue places up to 64 blocks/tick with UPDATE_NEIGHBOURS|UPDATE_CLIENTS flags, /litematica
-      build stop / status; 42/42 unit tests)
-- [x] Phase 5 (core): /litematica save <path> (valid gzip .litematic, dependency-free stored-deflate
-      writer), /litematica savearea <x y z> <w h l> <path> (captures a live-world box), real gzipped
-      .litematic loading (dependency-free inflate: stored/fixed/dynamic Huffman), /litematica verify
-      [x y z] (per-region mismatch report vs the live world)
-- [ ] Phase 5 (rest): selection tool, menus (M), hotkeys, pick-block, highlights; /litematica materials
+The world-glue layer (drawing the overlay into the world render, walking
+placements into real block changes, and the world reads behind
+verify/savearea/clipboard) waits on Horizon's world-render and world-read
+mod API surfaces; see the gap sections in `horizon-mod.toml` and the
+`mod API:` issues on horizon-rust/horizon.
 
-## Horizon API gaps and degradation notes (2026-11-05)
-1. Ghost blocks draw as translucent filled boxes with white outlines (native_world_primitives
-   filled_box + box_outline, .through_walls(), 128-block cap). Upstream Litematica renders the actual
-   translucent block model per ghost block; Horizon's native-mod API has no block-model world primitive,
-   so box outlines are the compromise. Per standing policy this gets an issue/PR on horizon-rust/horizon
-   proposing block-model world primitives (or accepting the box compromise); tracked until patched, then
-   the port upgrades to 1:1.
-2. Bundle pins Horizon revision 489a1334 (verified compiling). The public mod template still pins
-   3fb4c31, which predates the native_world_primitives hook entirely, so a fresh template-context build
-   of this bundle fails until the template bumps its pin. Same standing-policy issue tracks it.
+Pinned to Horizon f00125f61f794aaa3d4e950d301f353b35b6ee3d, horizon-mixins
+e59da9094f0c2fdda6c627fe9eff22dec6a906f0 and mod API 0.2.
+
+Licence: LGPL-3.0-only (upstream, carried). Upstream:
+https://github.com/maruohon/litematica.

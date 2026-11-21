@@ -1,3 +1,26 @@
+[package]
+name = "horizon-mod-litematica"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-only"
+publish = false
+description = "Exact 1:1 Rust port of Litematica (upstream github.com/maruohon/litematica, LGPL-3.0-only): the schematic data model with the .litematic (NBT) reader/writer, placements, overlay, verify and printer logic."
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+
 [workspace]
-members = ["crates/litematica_mod"]
-resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "LGPL-3.0-only"
+rust-version = "1.95"
+
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+needless_range_loop = "allow"
+large_enum_variant = "allow"

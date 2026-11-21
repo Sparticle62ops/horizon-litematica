@@ -200,10 +200,29 @@ pub fn parse_command(rest: &str) -> Option<Command> {
     Some(Command::Load { path, origin })
 }
 
+/// Resolve a user-supplied schematic file name into the mod's own
+/// `./schematics/` folder. Refuses absolute paths, separators, and
+/// leading-dot names, so a path typed in chat (or clicked from server text)
+/// can never name a file outside that folder.
+pub fn sandbox_path(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("litematica: missing file name".to_string());
+    }
+    if name.starts_with('/') || name.starts_with('\\') || name.contains('/') || name.contains('\\') || name.starts_with('.') {
+        return Err(format!(
+            "litematica: schematic files live in ./schematics/, pass a file name (got {name})"
+        ));
+    }
+    let _ = std::fs::create_dir_all("./schematics");
+    Ok(format!("./schematics/{name}"))
+}
+
 /// Read a .litematic file and install its full preview overlay (every
 /// non-air block as a ghost at the paste origin).
 pub fn load_schematic_file(path: &str, origin: (i32, i32, i32)) -> Result<usize, String> {
-    let data = std::fs::read(path).map_err(|e| format!("litematica: cannot read {path}: {e}"))?;
+    let path = sandbox_path(path)?;
+    let data = std::fs::read(&path).map_err(|e| format!("litematica: cannot read {path}: {e}"))?;
     let sch = Schematic::from_bytes_auto(&data).ok_or_else(|| "litematica: not a valid .litematic file".to_string())?;
     if let Ok(mut last) = LAST_SCHEMATIC.lock() {
         *last = Some(sch.clone());
@@ -230,13 +249,14 @@ pub fn last_schematic() -> Option<Schematic> {
 /// dependency-free while writing output any real reader can gunzip.
 /// Returns the region count written.
 pub fn save_loaded_schematic(path: &str) -> Result<usize, String> {
+    let path = sandbox_path(path)?;
     let sch = LAST_SCHEMATIC
         .lock()
         .map_err(|_| "litematica: schematic state poisoned".to_string())?
         .clone()
         .ok_or_else(|| "litematica: nothing loaded to save".to_string())?;
     let bytes = gzip_stored(&sch.to_bytes());
-    std::fs::write(path, &bytes).map_err(|e| format!("litematica: cannot write {path}: {e}"))?;
+    std::fs::write(&path, &bytes).map_err(|e| format!("litematica: cannot write {path}: {e}"))?;
     Ok(sch.regions.len())
 }
 
@@ -532,6 +552,52 @@ mod tests {
             Some(Command::Save { .. })
         ));
         assert!(parse_command("save").is_none());
+    }
+
+    #[test]
+    fn sandbox_keeps_schematic_files_in_the_mod_folder() {
+        use std::collections::BTreeMap;
+        assert_eq!(sandbox_path("house.litematic").as_deref(), Ok("./schematics/house.litematic"));
+        assert_eq!(sandbox_path("  house.litematic  ").as_deref(), Ok("./schematics/house.litematic"), "surrounding whitespace is trimmed");
+        for bad in ["/etc/passwd", "..", "../house.litematic", ".hidden", "a/b.litematic", "a\\b.litematic", ""] {
+            assert!(sandbox_path(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn save_refuses_paths_outside_the_sandbox() {
+        if let Ok(mut l) = LAST_SCHEMATIC.lock() {
+            *l = None;
+        }
+        let err = save_loaded_schematic("/tmp/litematica_none.litematic").unwrap_err();
+        assert!(err.contains("./schematics/"), "the sandbox error fires before the state check: {err}");
+    }
+
+    #[test]
+    fn save_writes_inside_the_sandbox_folder() {
+        use crate::litematic::{BlockState, Region, Schematic};
+        use std::collections::BTreeMap;
+        let mut s = Schematic::new("sandbox-rt", "sparticle", "litematica-port", 3700);
+        s.add_region("one", {
+            Region {
+                position: (0, 0, 0),
+                size: (1, 1, 1),
+                palette: vec![BlockState::air(), BlockState { name: "minecraft:stone".into(), properties: BTreeMap::new() }],
+                blocks: vec![1],
+                tile_entities: Vec::new(),
+                entities: Vec::new(),
+            }
+        });
+        s.recompute_metadata();
+        if let Ok(mut l) = LAST_SCHEMATIC.lock() {
+            *l = Some(s);
+        }
+        let regions = save_loaded_schematic("sandbox_rt_test.litematic").expect("the sandboxed save succeeds");
+        assert_eq!(regions, 1);
+        let bytes = std::fs::read("./schematics/sandbox_rt_test.litematic").expect("the file landed in ./schematics/");
+        let back = Schematic::from_bytes_auto(&bytes).expect("the written file loads back");
+        assert_eq!(back.metadata.name, "sandbox-rt");
+        assert_eq!(back.regions["one"].get(0, 0, 0).name, "minecraft:stone");
     }
 
     #[test]

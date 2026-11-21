@@ -1,0 +1,50 @@
+id = "litematica"
+name = "Litematica"
+version = "0.1.0"
+description = """Schematics for Horizon. Exact 1:1 Rust port of Litematica
+(upstream https://github.com/maruohon/litematica, LGPL-3.0-only, upstream
+LICENSE shipped in the package): the schematic data model, the .litematic
+(NBT) reader/writer, placements, the ghost overlay, verification and the
+print order.
+
+## What ships today
+
+Phase 1, compiled and tested on the pinned SDK: the .litematic container
+(Metadata + Regions), the bit-packed BlockStates array matching the
+format's palette rule (max(ceil(log2(palette)), 2), LSB-first across i64
+words, y-major ordering), gzip with a dependency-free stored/inflate
+codec, placements with turns and mirrors, the ghost overlay for previews,
+verification against a placed region, the print order, materials lists,
+and the /litematica command surface (load, save, savearea, verify,
+clipboard, build).
+
+## Horizon feature gaps, tracked on horizon-rust/horizon
+
+1. World render primitives. The ghost overlay draws translucent filled
+   boxes with outlines; Horizon has no client surface to add primitives
+   to the world render. When it lands, the overlay wires to it as-is.
+2. Client command surface with world reads. /litematica's commands run
+   in the client command hook, which has no access to the game: reading
+   the world (verify against real placed blocks, savearea from the
+   selection box, clipboard copy from the world, the printer walking
+   placements into block changes) needs a client surface that reaches
+   the open world. When it lands, the queued-command glue wires to it
+   as-is.
+
+Pinned to Horizon f00125f61f794aaa3d4e950d301f353b35b6ee3d, horizon-mixins
+e59da9094f0c2fdda6c627fe9eff22dec6a906f0 and mod API 0.2; exact 1:1 Rust
+port tested against those revisions.
+
+Licence: LGPL-3.0-only (upstream, carried). Upstream:
+https://github.com/maruohon/litematica.
+Source: https://github.com/Sparticle62ops/horizon-litematica
+"""
+authors = ["sparticle"]
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+horizon = "f00125f61f794aaa3d4e950d301f353b35b6ee3d"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

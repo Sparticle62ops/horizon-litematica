@@ -79,13 +79,16 @@ impl PackedStates {
         }
         let start = index as u64 * self.nbits as u64;
         let w0 = (start / 64) as usize;
+        if w0 >= self.words.len() {
+            return None;
+        }
         let off = (start % 64) as u32;
         let mask = (1u64 << self.nbits) - 1;
         if off + self.nbits as u32 <= 64 {
             Some(((self.words[w0] >> off) & mask) as u32)
         } else {
             let lo = self.words[w0] >> off;
-            let hi = self.words[w0 + 1] << (64 - off);
+            let hi = self.words.get(w0 + 1).copied().unwrap_or(0) << (64 - off);
             Some(((lo | hi) & mask) as u32)
         }
     }
@@ -107,6 +110,9 @@ impl PackedStates {
 pub fn nbits_for_palette(palette_len: usize) -> u8 {
     ((palette_len as f64).log2().ceil() as u8).max(2)
 }
+
+/// The fallback for out-of-bounds reads on a palette with no first entry.
+static AIR_STATE: BlockState = BlockState { name: String::new(), properties: BTreeMap::new() };
 
 #[derive(Clone, Debug)]
 pub struct Region {
@@ -133,18 +139,36 @@ impl Region {
     }
 
     /// The palette index at (x, y, z), region-local, x fastest then z then y.
-    pub fn index_of(&self, x: usize, y: usize, z: usize) -> usize {
-        let (w, _, l) = self.dims();
-        y * (w * l) + z * w + x
+    /// None when any coordinate is outside the region.
+    pub fn index_of(&self, x: usize, y: usize, z: usize) -> Option<usize> {
+        let (w, h, l) = self.dims();
+        if x >= w || y >= h || z >= l {
+            return None;
+        }
+        Some((y as u64 * w as u64 * l as u64 + z as u64 * w as u64 + x as u64) as usize)
     }
 
+    /// The block state at (x, y, z), or None when the coordinate is outside
+    /// the region or the stored index is past the palette.
+    pub fn at(&self, x: usize, y: usize, z: usize) -> Option<&BlockState> {
+        let i = self.index_of(x, y, z)?;
+        let b = *self.blocks.get(i)?;
+        self.palette.get(b as usize)
+    }
+
+    /// The block state at (x, y, z): air (the palette's first entry, the
+    /// format's air convention) for an out-of-bounds coordinate.
     pub fn get(&self, x: usize, y: usize, z: usize) -> &BlockState {
-        &self.palette[self.blocks[self.index_of(x, y, z)] as usize]
+        self.at(x, y, z).or_else(|| self.palette.first()).unwrap_or(&AIR_STATE)
     }
 
+    /// Bounds-checked: writes outside the region are ignored.
     pub fn set(&mut self, x: usize, y: usize, z: usize, state: u32) {
-        let i = self.index_of(x, y, z);
-        self.blocks[i] = state;
+        if let Some(i) = self.index_of(x, y, z) {
+            if let Some(slot) = self.blocks.get_mut(i) {
+                *slot = state;
+            }
+        }
     }
 
     pub fn packed(&self) -> PackedStates {
@@ -171,16 +195,31 @@ impl Region {
         (name.to_string(), Value::Compound(c))
     }
 
-    pub fn from_nbt_plain(name: &str, v: &Value) -> Option<Self> {
+    pub fn from_nbt_plain(_name: &str, v: &Value) -> Option<Self> {
         let Value::Compound(c) = v else { return None };
         let pos = compound_xyz(c.get("Position")?)?;
         let size = compound_xyz(c.get("Size")?)?;
         let Value::List(palette_nbt) = c.get("BlockStatePalette")? else { return None };
         let palette: Vec<BlockState> = palette_nbt.iter().filter_map(BlockState::from_nbt).collect();
         let Value::LongArray(longs) = c.get("BlockStates")? else { return None };
-        let volume = size.0.unsigned_abs() as usize * size.1.unsigned_abs() as usize * size.2.unsigned_abs() as usize;
+        let (sw, sh, sl) = (
+            size.0.unsigned_abs() as u64,
+            size.1.unsigned_abs() as u64,
+            size.2.unsigned_abs() as u64,
+        );
+        // Checked arithmetic plus the same 8,388,608-block cap saves use, so a
+        // crafted Size cannot overflow the volume or blow up memory.
+        let volume = sw.checked_mul(sh).and_then(|v| v.checked_mul(sl))?;
+        if volume > 8_388_608 {
+            return None;
+        }
+        let volume = volume as usize;
         let packed = PackedStates::from_long_array(longs, volume, nbits_for_palette(palette.len()));
-        let blocks: Vec<u32> = (0..volume).map(|i| packed.get(i).unwrap_or(0)).collect();
+        // Palette indices past the palette's end are air (0), not a panic.
+        let blocks: Vec<u32> = (0..volume)
+            .map(|i| packed.get(i).unwrap_or(0))
+            .map(|b| if (b as usize) >= palette.len() { 0 } else { b })
+            .collect();
         let tile_entities = match c.get("TileEntities") {
             Some(Value::List(l)) => l.clone(),
             _ => Vec::new(),
@@ -240,25 +279,28 @@ impl Schematic {
     /// Recompute the derived metadata fields after editing regions.
     pub fn recompute_metadata(&mut self) {
         self.metadata.region_count = self.regions.len() as i32;
-        let mut total_blocks = 0usize;
-        let mut total_volume = 0usize;
-        let mut min = [i32::MAX; 3];
-        let mut max = [i32::MIN; 3];
+        // Saturating in i64: a crafted region cannot overflow the totals or
+        // the enclosing-size arithmetic.
+        let mut total_blocks = 0i64;
+        let mut total_volume = 0i64;
+        let mut min = [i64::MAX; 3];
+        let mut max = [i64::MIN; 3];
         for r in self.regions.values() {
             let (w, h, l) = r.dims();
-            total_volume += w * h * l;
-            total_blocks += r.blocks.iter().filter(|b| **b != 0).count();
-            let (px, py, pz) = r.position;
-            let (sx, sy, sz) = (r.size.0.signum(), r.size.1.signum(), r.size.2.signum());
+            total_volume = total_volume.saturating_add((w as i64).saturating_mul(h as i64).saturating_mul(l as i64));
+            total_blocks = total_blocks.saturating_add(r.blocks.iter().filter(|b| **b != 0).count() as i64);
+            let (px, py, pz) = (r.position.0 as i64, r.position.1 as i64, r.position.2 as i64);
+            let (sx, sy, sz) = (r.size.0.signum() as i64, r.size.1.signum() as i64, r.size.2.signum() as i64);
+            let (ex, ey, ez) = (r.size.0.unsigned_abs() as i64, r.size.1.unsigned_abs() as i64, r.size.2.unsigned_abs() as i64);
             let corners = [
                 (px, py, pz),
-                (px + sx * r.size.0.unsigned_abs() as i32, py, pz),
-                (px, py + sy * r.size.1.unsigned_abs() as i32, pz),
-                (px, py, pz + sz * r.size.2.unsigned_abs() as i32),
-                (px + sx * r.size.0.unsigned_abs() as i32, py + sy * r.size.1.unsigned_abs() as i32, pz),
-                (px + sx * r.size.0.unsigned_abs() as i32, py, pz + sz * r.size.2.unsigned_abs() as i32),
-                (px, py + sy * r.size.1.unsigned_abs() as i32, pz + sz * r.size.2.unsigned_abs() as i32),
-                (px + sx * r.size.0.unsigned_abs() as i32, py + sy * r.size.1.unsigned_abs() as i32, pz + sz * r.size.2.unsigned_abs() as i32),
+                (px + sx * ex, py, pz),
+                (px, py + sy * ey, pz),
+                (px, py, pz + sz * ez),
+                (px + sx * ex, py + sy * ey, pz),
+                (px + sx * ex, py, pz + sz * ez),
+                (px, py + sy * ey, pz + sz * ez),
+                (px + sx * ex, py + sy * ey, pz + sz * ez),
             ];
             for c in corners {
                 for a in 0..3 {
@@ -267,12 +309,17 @@ impl Schematic {
                 }
             }
         }
-        self.metadata.total_blocks = total_blocks as i32;
-        self.metadata.total_volume = total_volume as i32;
+        let clamp = |v: i64| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        self.metadata.total_blocks = clamp(total_blocks);
+        self.metadata.total_volume = clamp(total_volume);
         if self.regions.is_empty() {
             self.metadata.enclosing_size = (0, 0, 0);
         } else {
-            self.metadata.enclosing_size = (max[0] - min[0], max[1] - min[1], max[2] - min[2]);
+            self.metadata.enclosing_size = (
+                clamp(max[0] - min[0]),
+                clamp(max[1] - min[1]),
+                clamp(max[2] - min[2]),
+            );
         }
     }
 
@@ -680,10 +727,15 @@ impl Schematic {
     }
 }
 
+#[cfg(test)]
 const VECTOR_1_GZ: &str = "1f8b0800000000000003cb48cdc9c95728cf2fca4951c818016c00bce00908f0000000";
+#[cfg(test)]
 const VECTOR_2_GZ: &str = "1f8b0800000000000203edcadb1182301400d1566e05f4a4100451a221c147f53a56e1c7f9dcd953a714f736f74b1c4b7eac31e6679cdbf5b645de5389fadd97c3fb15433e75bf82611886611886611886611886611886611886611886611886611886611886611886611886611886611886611886611886611886ff127f00127f7f1c50460000";
+#[cfg(test)]
 const VECTOR_3_GZ: &str = "1f8b0808c221ed6a02ff746573742e6c6974656d6174696300cb48cdc9c95728cf2fca4951c818016c00bce00908f0000000";
+#[cfg(test)]
 const VECTOR_1_IN: &[u8] = b"hello world hello world hello world hello world hello world hello world hello world hello world hello world hello world hello world hello world hello world hello world hello world hello world hello world hello world hello world hello world ";
+#[cfg(test)]
 const VECTOR_2_IN: &[u8] = b"the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. ";
 
 /// Parse a state key like "minecraft:oak_planks[facing=north]" into a
@@ -822,7 +874,7 @@ mod tests {
     fn index_order_is_x_fastest_then_z_then_y() {
         let r = region2x2x2();
         // set(1, 0, 1) is index y=0: z*w+x = 1*2+1 = 3
-        assert_eq!(r.index_of(1, 0, 1), 3);
+        assert_eq!(r.index_of(1, 0, 1), Some(3));
         assert_eq!(r.blocks[3], 1);
         assert_eq!(r.get(1, 0, 1).name, "minecraft:stone");
     }
@@ -856,6 +908,61 @@ mod tests {
     }
 
     #[test]
+    fn out_of_bounds_reads_and_writes_are_safe() {
+        let mut r = region2x2x2();
+        assert_eq!(r.index_of(2, 0, 0), None, "x at the width bound is outside");
+        assert_eq!(r.index_of(0, 2, 0), None);
+        assert_eq!(r.index_of(0, 0, 2), None);
+        assert_eq!(r.get(9, 9, 9).name, "minecraft:air", "out of bounds reads air");
+        let before = r.blocks.clone();
+        r.set(9, 9, 9, 1); // must not panic
+        assert_eq!(r.blocks, before, "out of bounds writes are ignored");
+    }
+
+    #[test]
+    fn load_caps_region_volume_and_size_arithmetic() {
+        // 4096^3 = 68.7 billion blocks, over the 8,388,608 cap.
+        let mut size = BTreeMap::new();
+        for (k, v) in [("x", 4096), ("y", 4096), ("z", 4096)] {
+            size.insert(k.into(), Value::Int(v));
+        }
+        let mut c: BTreeMap<String, Value> = BTreeMap::new();
+        c.insert("Position".into(), Value::Compound(BTreeMap::new()));
+        c.insert("Size".into(), Value::Compound(size));
+        let mut air = BTreeMap::new();
+        air.insert("Name".into(), Value::String("minecraft:air".into()));
+        c.insert("BlockStatePalette".into(), Value::List(vec![Value::Compound(air.clone())]));
+        c.insert("BlockStates".into(), Value::LongArray(vec![0]));
+        assert!(Region::from_nbt_plain("big", &Value::Compound(c)).is_none(), "over-cap volumes must fail the load");
+
+        // i32::MAX sized dimensions: checked arithmetic, not an overflow panic.
+        let mut huge = BTreeMap::new();
+        for (k, v) in [("x", i32::MAX), ("y", i32::MAX), ("z", i32::MAX)] {
+            huge.insert(k.into(), Value::Int(v));
+        }
+        let mut c2: BTreeMap<String, Value> = BTreeMap::new();
+        c2.insert("Position".into(), Value::Compound(BTreeMap::new()));
+        c2.insert("Size".into(), Value::Compound(huge));
+        c2.insert("BlockStatePalette".into(), Value::List(vec![Value::Compound(air.clone())]));
+        c2.insert("BlockStates".into(), Value::LongArray(vec![0]));
+        assert!(Region::from_nbt_plain("huge", &Value::Compound(c2)).is_none());
+    }
+
+    #[test]
+    fn palette_indices_past_the_end_load_as_air() {
+        let mut r = region2x2x2(); // palette [air, stone]
+        r.blocks = vec![7u32; 8]; // 7 is past the 2-entry palette
+        let bytes = {
+            let mut s = Schematic::new("bad", "a", "g", 3700);
+            s.add_region("r", r);
+            s.to_bytes()
+        };
+        let back = Schematic::from_bytes(&bytes).unwrap();
+        let region = &back.regions["r"];
+        assert_eq!(region.get(0, 0, 0).name, "minecraft:air", "an out-of-range palette index reads air, not a panic");
+    }
+
+    #[test]
     fn metadata_derived_fields() {
         let mut s = Schematic::new("m", "a", "g", 3700);
         s.add_region("r", region2x2x2()); // position (10,64,-5), size (2,2,2)
@@ -868,8 +975,6 @@ mod tests {
 
     #[test]
     fn long_array_sign_survives() {
-        let p = PackedStates::from_values(&[3, 3, 3, 3], 2);
-        let longs = p.to_long_array();
         let p = PackedStates::from_values(&[3u32; 32], 2); // 64 bits -> word 0 all ones
         let longs = p.to_long_array();
         assert_eq!(longs[0], -1i64, "a full word must read back as a negative i64, like the Java side writes");
@@ -978,9 +1083,10 @@ mod savearea_tests {
         assert_eq!(region.position, (5, -3, 7));
         let i = region.index_of(1, 1, 0);
         assert_eq!(
-            region.palette[region.blocks[i] as usize].name,
-            "minecraft:dirt"
+            region.at(1, 1, 0).map(|s| s.name.as_str()),
+            Some("minecraft:dirt")
         );
+        assert!(i.is_some());
     }
 }
 

@@ -42,10 +42,24 @@ impl Value {
 pub struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
+    /// Current compound/list nesting depth, capped by `MAX_DEPTH`.
+    depth: u32,
 }
 
+/// The nesting limit: a crafted or corrupt file cannot recurse the reader
+/// into stack overflow.
+pub const MAX_DEPTH: u32 = 512;
+
 impl<'a> Reader<'a> {
-    pub fn new(data: &'a [u8]) -> Self { Self { data, pos: 0 } }
+    pub fn new(data: &'a [u8]) -> Self { Self { data, pos: 0, depth: 0 } }
+
+    /// Cap a length read from the file by the bytes actually left, so a
+    /// corrupt length cannot ask for a giant allocation before any bounds
+    /// check happens.
+    fn cap_len(&self, n: usize, min_bytes_per_item: usize) -> usize {
+        let left = self.data.len() - self.pos;
+        n.min(left / min_bytes_per_item)
+    }
 
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let out = self.data.get(self.pos..self.pos + n)?;
@@ -87,8 +101,11 @@ impl<'a> Reader<'a> {
                 ])))
             }
             7 => {
-                let n = self.i32()? as usize;
-                Some(Value::ByteArray(self.take(n)?.to_vec()))
+                let n = self.i32()?;
+                if n < 0 {
+                    return None;
+                }
+                Some(Value::ByteArray(self.take(n as usize)?.to_vec()))
             }
             8 => {
                 let n = self.u16()? as usize;
@@ -97,25 +114,60 @@ impl<'a> Reader<'a> {
             }
             9 => {
                 let inner = *self.take(1)?.first()?;
-                let n = self.i32()? as usize;
-                let mut out = Vec::with_capacity(n);
-                for _ in 0..n {
-                    out.push(self.payload(inner)?);
+                let n = self.i32()?;
+                if n < 0 {
+                    return None;
                 }
+                // Every list element costs at least its type byte, so cap the
+                // count by the bytes left instead of trusting the length.
+                let n = self.cap_len(n as usize, 1);
+                self.depth += 1;
+                if self.depth > MAX_DEPTH {
+                    self.depth -= 1;
+                    return None;
+                }
+                let mut out = Vec::new();
+                for _ in 0..n {
+                    match self.payload(inner) {
+                        Some(v) => out.push(v),
+                        None => {
+                            self.depth -= 1;
+                            return None;
+                        }
+                    }
+                }
+                self.depth -= 1;
                 Some(Value::List(out))
             }
-            10 => Some(Value::Compound(self.compound_body()?)),
+            10 => {
+                self.depth += 1;
+                if self.depth > MAX_DEPTH {
+                    self.depth -= 1;
+                    return None;
+                }
+                let body = self.compound_body();
+                self.depth -= 1;
+                Some(Value::Compound(body?))
+            }
             11 => {
-                let n = self.i32()? as usize;
-                let mut out = Vec::with_capacity(n);
+                let n = self.i32()?;
+                if n < 0 {
+                    return None;
+                }
+                let n = self.cap_len(n as usize, 4);
+                let mut out = Vec::new();
                 for _ in 0..n {
                     out.push(self.i32()?);
                 }
                 Some(Value::IntArray(out))
             }
             12 => {
-                let n = self.i32()? as usize;
-                let mut out = Vec::with_capacity(n);
+                let n = self.i32()?;
+                if n < 0 {
+                    return None;
+                }
+                let n = self.cap_len(n as usize, 8);
+                let mut out = Vec::new();
                 for _ in 0..n {
                     out.push(self.i64()?);
                 }
@@ -145,7 +197,7 @@ impl<'a> Reader<'a> {
             return None;
         }
         let n = self.u16()? as usize;
-        String::from_utf8_lossy(self.take(n)?); // root name
+        let _ = String::from_utf8_lossy(self.take(n)?); // root name
         self.compound_body()
     }
 }
@@ -242,6 +294,51 @@ mod tests {
         let bytes = write_root(&s);
         let back = Reader::new(&bytes).root().unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn nesting_is_capped_at_512() {
+        // 600 nested compounds, each entry tag 10 with an empty name.
+        let mut bytes = Vec::new();
+        bytes.push(10);
+        bytes.extend_from_slice(&0u16.to_be_bytes());
+        for _ in 0..600 {
+            bytes.extend_from_slice(&[10, 0, 0]);
+        }
+        bytes.push(0);
+        assert!(Reader::new(&bytes).root().is_none(), "over the depth cap must fail, not overflow the stack");
+    }
+
+    #[test]
+    fn array_lengths_are_capped_by_the_bytes_left() {
+        // A list claiming 2^31-1 elements with no backing data: the reader
+        // caps by the bytes left instead of pre-allocating.
+        let mut bytes = vec![10u8];
+        bytes.extend_from_slice(&0x7FFF_FFFFu32.to_be_bytes());
+        let v = Reader::new(&bytes).payload(9).expect("a capped empty list is still a value");
+        assert!(matches!(v, Value::List(l) if l.is_empty()));
+
+        // The same claim end to end: the file loads, the entry fails cleanly.
+        let mut full = vec![10u8];
+        full.extend_from_slice(&0u16.to_be_bytes());
+        full.extend_from_slice(&[9, 0, 1, b'l', 10]);
+        full.extend_from_slice(&0x7FFF_FFFFu32.to_be_bytes());
+        full.push(0);
+        assert!(Reader::new(&full).root().is_none(), "no data behind the claim must fail, not allocate");
+    }
+
+    #[test]
+    fn negative_array_lengths_fail() {
+        assert!(Reader::new(&(-1i32).to_be_bytes()).payload(11).is_none());
+        assert!(Reader::new(&(-1i64).to_be_bytes()).payload(12).is_none());
+
+        // Through a real file: a negative IntArray entry kills the whole load.
+        let mut full = vec![10u8];
+        full.extend_from_slice(&0u16.to_be_bytes());
+        full.extend_from_slice(&[11, 0, 1, b'x']);
+        full.extend_from_slice(&(-1i32).to_be_bytes());
+        full.push(0);
+        assert!(Reader::new(&full).root().is_none());
     }
 
     #[test]

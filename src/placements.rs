@@ -56,7 +56,10 @@ pub fn transform(region: &Region, turns: u32, mirror_x: bool, mirror_z: bool) ->
     for y in 0..h {
         for z in 0..l {
             for x in 0..w {
-                let src = region.blocks[region.index_of(x, y, z)];
+                let src = region
+                    .index_of(x, y, z)
+                    .and_then(|i| region.blocks.get(i).copied())
+                    .unwrap_or(0);
                 let dst_idx = match index_map.get(&src) {
                     Some(i) => *i,
                     None => {
